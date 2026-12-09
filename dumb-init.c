@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/ptrace.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -71,6 +72,27 @@ void forward_signal(int signum) {
 }
 
 /*
+ * A child that calls PTRACE_TRACEME makes its parent, us, its tracer; an orphan
+ * reparented to us can do this too. waitpid then reports its ptrace stops even
+ * without WUNTRACED, and it stays stopped until we let it go. Detach and deliver
+ * the signal it stopped on, except the SIGTRAP that ptrace raises after execve,
+ * which the kernel sends as SI_USER from the tracee itself.
+ */
+void release_tracee(pid_t pid, int stopsig) {
+    int signum = stopsig;
+    siginfo_t info;
+    if (stopsig == SIGTRAP &&
+            ptrace(PTRACE_GETSIGINFO, pid, NULL, &info) == 0 &&
+            info.si_code == SI_USER && info.si_pid == pid) {
+        signum = 0;
+    }
+    DEBUG("Detaching tracee %d, stopped on signal %d.\n", pid, stopsig);
+    if (ptrace(PTRACE_DETACH, pid, NULL, (void *)(long)signum) == -1 && errno != ESRCH) {
+        PRINTERR("Failed to detach tracee %d: %s\n", pid, strerror(errno));
+    }
+}
+
+/*
  * The dumb-init signal handler.
  *
  * The main job of this signal handler is to forward signals along to our child
@@ -103,6 +125,9 @@ void handle_signal(int signum) {
             if (WIFEXITED(status)) {
                 exit_status = WEXITSTATUS(status);
                 DEBUG("A child with PID %d exited with exit status %d.\n", killed_pid, exit_status);
+            } else if (WIFSTOPPED(status)) {
+                release_tracee(killed_pid, WSTOPSIG(status));
+                continue;
             } else {
                 assert(WIFSIGNALED(status));
                 exit_status = 128 + WTERMSIG(status);

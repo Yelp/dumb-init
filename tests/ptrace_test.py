@@ -41,7 +41,6 @@ def run_tracee(mode):
     return proc.returncode, stderr
 
 
-@pytest.mark.xfail(strict=True, reason='dumb-init aborts on a ptrace stop')
 @pytest.mark.parametrize(
     'mode,expected', [
         ('handled', 0),
@@ -60,7 +59,6 @@ def test_releases_child_that_made_it_tracer(mode, expected):
     assert returncode == expected
 
 
-@pytest.mark.xfail(strict=True, reason='dumb-init aborts on a ptrace stop')
 @pytest.mark.usefixtures('both_setsid_modes')
 def test_debug_output_names_the_detach():
     with mock.patch.dict(os.environ, {'DUMB_INIT_DEBUG': '1'}):
