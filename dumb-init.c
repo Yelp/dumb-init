@@ -10,14 +10,17 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/ptrace.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <syslog.h>
 #include <unistd.h>
 #include "VERSION.h"
 
@@ -71,6 +74,41 @@ void forward_signal(int signum) {
 }
 
 /*
+ * A child that calls PTRACE_TRACEME makes its parent, us, its tracer; an orphan
+ * reparented to us can do this too. waitpid then reports its ptrace stops even
+ * without WUNTRACED, and it stays stopped until we let it go. Detach and deliver
+ * the signal it stopped on, except the SIGTRAP that ptrace raises after execve,
+ * which the kernel sends as SI_USER from the tracee itself.
+ */
+void release_tracee(pid_t pid, int stopsig) {
+    int signum = stopsig;
+    siginfo_t info;
+    if (stopsig == SIGTRAP &&
+            ptrace(PTRACE_GETSIGINFO, pid, NULL, &info) == 0 &&
+            info.si_code == SI_USER && info.si_pid == pid) {
+        signum = 0;
+    }
+    char path[32], cmdline[512] = "";
+    snprintf(path, sizeof path, "/proc/%d/cmdline", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, cmdline, sizeof cmdline - 1);
+        for (ssize_t i = 0; i + 1 < n; i++) {
+            if (cmdline[i] == '\0') cmdline[i] = ' ';
+        }
+        close(fd);
+    }
+    openlog("dumb-init", LOG_PID, LOG_USER);
+    syslog(LOG_WARNING, "pid %d is our tracee (PTRACE_TRACEME) and stopped on signal %d; detaching with signal %d: %s",
+           pid, stopsig, signum, cmdline);
+    DEBUG("Detaching tracee %d, stopped on signal %d.\n", pid, stopsig);
+    if (ptrace(PTRACE_DETACH, pid, NULL, (void *)(long)signum) == -1 && errno != ESRCH) {
+        syslog(LOG_ERR, "PTRACE_DETACH of pid %d failed: %m", pid);
+        PRINTERR("Failed to detach tracee %d: %s\n", pid, strerror(errno));
+    }
+}
+
+/*
  * The dumb-init signal handler.
  *
  * The main job of this signal handler is to forward signals along to our child
@@ -103,6 +141,9 @@ void handle_signal(int signum) {
             if (WIFEXITED(status)) {
                 exit_status = WEXITSTATUS(status);
                 DEBUG("A child with PID %d exited with exit status %d.\n", killed_pid, exit_status);
+            } else if (WIFSTOPPED(status)) {
+                release_tracee(killed_pid, WSTOPSIG(status));
+                continue;
             } else {
                 assert(WIFSIGNALED(status));
                 exit_status = 128 + WTERMSIG(status);
